@@ -45,37 +45,57 @@ function prezium_sergo_guess_bereich( $hay ) {
 	return 'Sonstiges';
 }
 
-/** Gesamten Sergo-Katalog über die REST-API einlesen: slug => Bereich. */
+/** HTTP-Abruf mit Statusinfo fürs Scan-Protokoll. */
+function prezium_sergo_fetch( $url, &$log ) {
+	$r = wp_remote_get( $url, array( 'timeout' => 25 ) );
+	if ( is_wp_error( $r ) ) {
+		$log[] = $url . ' → ' . $r->get_error_message();
+		return null;
+	}
+	$code = wp_remote_retrieve_response_code( $r );
+	$body = wp_remote_retrieve_body( $r );
+	$log[] = $url . ' → HTTP ' . $code . ' · ' . strlen( $body ) . ' B · ' . substr( preg_replace( '/\s+/', ' ', wp_strip_all_tags( $body ) ), 0, 120 );
+	return 200 === $code ? json_decode( $body, true ) : null;
+}
+
+/** Gesamten Sergo-Katalog über die REST-API einlesen: slug => Bereich. Protokoll in Option prezium_sergo_scanlog. */
 function prezium_sergo_scan() {
+	$log  = array();
 	$cats = array();
 	for ( $pg = 1; $pg <= 5; $pg++ ) {
-		$j = json_decode( prezium_sergo_get( PREZIUM_SERGO_BASE . '/wp-json/wp/v2/product_cat?per_page=100&page=' . $pg . '&_fields=id,name,slug' ), true );
-		if ( empty( $j ) || ! is_array( $j ) ) {
-			break;
-		}
-		foreach ( $j as $c ) {
-			$cats[ (int) $c['id'] ] = ( $c['name'] ?? '' ) . ' ' . ( $c['slug'] ?? '' );
-		}
-	}
-	$list = array();
-	for ( $pg = 1; $pg <= 40; $pg++ ) {
-		$j = json_decode( prezium_sergo_get( PREZIUM_SERGO_BASE . '/wp-json/wp/v2/product?per_page=100&page=' . $pg . '&_fields=slug,product_cat' ), true );
+		$j = prezium_sergo_fetch( PREZIUM_SERGO_BASE . '/wp-json/wp/v2/product_cat?per_page=100&page=' . $pg, $log );
 		if ( empty( $j ) || ! is_array( $j ) || isset( $j['code'] ) ) {
 			break;
 		}
-		foreach ( $j as $it ) {
-			$hay = $it['slug'] ?? '';
-			foreach ( (array) ( $it['product_cat'] ?? array() ) as $cid ) {
-				$hay .= ' ' . ( $cats[ (int) $cid ] ?? '' );
+		foreach ( $j as $c ) {
+			$cats[ (int) ( $c['id'] ?? 0 ) ] = ( $c['name'] ?? '' ) . ' ' . ( $c['slug'] ?? '' );
+		}
+	}
+	$list = array();
+	foreach ( array( 50, 20 ) as $per ) {
+		for ( $pg = 1; $pg <= 80; $pg++ ) {
+			$j = prezium_sergo_fetch( PREZIUM_SERGO_BASE . '/wp-json/wp/v2/product?per_page=' . $per . '&page=' . $pg, $log );
+			if ( empty( $j ) || ! is_array( $j ) || isset( $j['code'] ) ) {
+				break;
 			}
-			if ( ! empty( $it['slug'] ) ) {
-				$list[ $it['slug'] ] = prezium_sergo_guess_bereich( $hay );
+			foreach ( $j as $it ) {
+				$hay = ( $it['slug'] ?? '' ) . ' ' . wp_strip_all_tags( $it['title']['rendered'] ?? '' );
+				foreach ( (array) ( $it['product_cat'] ?? array() ) as $cid ) {
+					$hay .= ' ' . ( $cats[ (int) $cid ] ?? '' );
+				}
+				if ( ! empty( $it['slug'] ) ) {
+					$list[ $it['slug'] ] = prezium_sergo_guess_bereich( $hay );
+				}
+			}
+			if ( count( $j ) < $per ) {
+				break;
 			}
 		}
-		if ( count( $j ) < 100 ) {
+		if ( $list ) {
 			break;
 		}
 	}
+	update_option( 'prezium_sergo_scanlog', array_slice( $log, 0, 12 ), false );
 	update_option( 'prezium_sergo_all', $list, false );
 	return $list;
 }
@@ -102,6 +122,10 @@ function prezium_render_sergo_page() {
 		wp_nonce_field( 'prezium_sergo_scan' );
 		submit_button( __( 'Gesamten Katalog scannen', 'prezium' ), 'primary', 'submit', false );
 		echo '</form>';
+		$slog = get_option( 'prezium_sergo_scanlog', array() );
+		if ( $slog ) {
+			echo '<h3>' . esc_html__( 'Scan-Protokoll', 'prezium' ) . '</h3><pre style="white-space:pre-wrap;max-width:900px">' . esc_html( implode( "\n", $slog ) ) . '</pre>';
+		}
 		$known = get_option( 'prezium_sergo_all', array() );
 		if ( $known ) {
 			$by = array_count_values( $known );
