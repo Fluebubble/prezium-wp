@@ -144,13 +144,16 @@ function prezium_render_sergo_page() {
 		}
 	} elseif ( $offset < $total ) {
 		echo '<p><strong>' . esc_html( sprintf( __( 'Fortschritt: %1$d von %2$d …', 'prezium' ), min( $offset, $total ), $total ) ) . '</strong></p>';
+		$st = get_option( 'prezium_sergo_stats', array( 'ok' => 0, 'fail' => 0 ) );
+		echo '<p>' . esc_html( sprintf( 'OK: %d · Fehler: %d', (int) $st['ok'], (int) $st['fail'] ) ) . '</p>';
 		echo '<form id="prez-sergo" method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '">';
 		echo '<input type="hidden" name="action" value="prezium_sergo_import"><input type="hidden" name="offset" value="' . esc_attr( $offset ) . '"><input type="hidden" name="mode" value="' . esc_attr( $mode ) . '">';
 		wp_nonce_field( 'prezium_sergo_import' );
 		submit_button( __( 'Weiter', 'prezium' ) );
-		echo '</form><script>document.getElementById("prez-sergo").submit();</script>';
+		echo '</form><script>HTMLFormElement.prototype.submit.call(document.getElementById("prez-sergo"));</script>';
 	} else {
-		echo '<div class="notice notice-success"><p>' . esc_html__( 'Import abgeschlossen.', 'prezium' ) . '</p></div>';
+		$st = get_option( 'prezium_sergo_stats', array( 'ok' => 0, 'fail' => 0 ) );
+		echo '<div class="notice notice-success"><p>' . esc_html( sprintf( 'Import abgeschlossen. OK: %d · Fehler: %d', (int) $st['ok'], (int) $st['fail'] ) ) . '</p></div>';
 	}
 	echo '</div>';
 }
@@ -175,9 +178,15 @@ add_action( 'admin_post_prezium_sergo_import', function () {
 	$mode   = ( isset( $_POST['mode'] ) && 'all' === $_POST['mode'] ) ? 'all' : 'sel';
 	$offset = isset( $_POST['offset'] ) ? absint( $_POST['offset'] ) : 0;
 	$slice  = array_slice( prezium_sergo_run_list( $mode ), $offset, PREZIUM_SERGO_BATCH, true );
+	$stats = ( 0 === $offset ) ? array( 'ok' => 0, 'fail' => 0 ) : get_option( 'prezium_sergo_stats', array( 'ok' => 0, 'fail' => 0 ) );
 	foreach ( $slice as $slug => $bereich ) {
-		prezium_sergo_import_one( $slug, $bereich );
+		if ( prezium_sergo_import_one( $slug, $bereich ) ) {
+			$stats['ok']++;
+		} else {
+			$stats['fail']++;
+		}
 	}
+	update_option( 'prezium_sergo_stats', $stats, false );
 	wp_safe_redirect( admin_url( 'edit.php?post_type=prezium_product&page=prezium-sergo&run=1&mode=' . $mode . '&offset=' . ( $offset + PREZIUM_SERGO_BATCH ) ) );
 	exit;
 } );
