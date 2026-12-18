@@ -14,47 +14,147 @@ add_action( 'admin_menu', function () {
 	add_submenu_page( 'edit.php?post_type=prezium_product', __( 'Sergo-Import', 'prezium' ), __( 'Sergo-Import', 'prezium' ), 'manage_options', 'prezium-sergo', 'prezium_render_sergo_page' );
 } );
 
+/** Liste für den Lauf: "all" = komplett gescannter Katalog, sonst die feste Auswahl. */
+function prezium_sergo_run_list( $mode ) {
+	if ( 'all' === $mode ) {
+		$l = get_option( 'prezium_sergo_all', array() );
+		return is_array( $l ) ? $l : array();
+	}
+	require_once get_template_directory() . '/inc/sergo-data.php';
+	return prezium_sergo_list();
+}
+
+/** Bereich aus Kategorienamen/Slugs ableiten (Schlüsselwörter, ru/uk/en). */
+function prezium_sergo_guess_bereich( $hay ) {
+	$hay = function_exists( 'mb_strtolower' ) ? mb_strtolower( $hay, 'UTF-8' ) : strtolower( $hay );
+	$map = array(
+		'Türen'           => array( 'dver', 'двер', 'door', 'porta', 'drzwi' ),
+		'Parkett'         => array( 'parket', 'паркет', 'parquet', 'laminat', 'ламинат', 'engineered', 'floor', 'напольн' ),
+		'Fenster'         => array( 'okna', 'okno', 'окн', 'окна', 'window', 'fenster' ),
+		'Terrassendielen' => array( 'terras', 'террас', 'decking', 'deck' ),
+		'Licht'           => array( 'ljustr', 'люстр', 'svetil', 'светильн', 'torsher', 'торшер', 'lamp', 'ламп', 'light', 'свет', 'osveshch', 'освещ' ),
+		'Möbel'           => array( 'mebel', 'мебел', 'kreslo', 'кресл', 'divan', 'диван', 'krovat', 'кроват', 'stul', 'стул', 'stol', 'стол', 'komod', 'комод', 'konsol', 'консол', 'shkaf', 'шкаф', 'furniture' ),
+	);
+	foreach ( $map as $bereich => $words ) {
+		foreach ( $words as $w ) {
+			if ( false !== strpos( $hay, $w ) ) {
+				return $bereich;
+			}
+		}
+	}
+	return 'Sonstiges';
+}
+
+/** Gesamten Sergo-Katalog über die REST-API einlesen: slug => Bereich. */
+function prezium_sergo_scan() {
+	$cats = array();
+	for ( $pg = 1; $pg <= 5; $pg++ ) {
+		$j = json_decode( prezium_sergo_get( PREZIUM_SERGO_BASE . '/wp-json/wp/v2/product_cat?per_page=100&page=' . $pg . '&_fields=id,name,slug' ), true );
+		if ( empty( $j ) || ! is_array( $j ) ) {
+			break;
+		}
+		foreach ( $j as $c ) {
+			$cats[ (int) $c['id'] ] = ( $c['name'] ?? '' ) . ' ' . ( $c['slug'] ?? '' );
+		}
+	}
+	$list = array();
+	for ( $pg = 1; $pg <= 40; $pg++ ) {
+		$j = json_decode( prezium_sergo_get( PREZIUM_SERGO_BASE . '/wp-json/wp/v2/product?per_page=100&page=' . $pg . '&_fields=slug,product_cat' ), true );
+		if ( empty( $j ) || ! is_array( $j ) || isset( $j['code'] ) ) {
+			break;
+		}
+		foreach ( $j as $it ) {
+			$hay = $it['slug'] ?? '';
+			foreach ( (array) ( $it['product_cat'] ?? array() ) as $cid ) {
+				$hay .= ' ' . ( $cats[ (int) $cid ] ?? '' );
+			}
+			if ( ! empty( $it['slug'] ) ) {
+				$list[ $it['slug'] ] = prezium_sergo_guess_bereich( $hay );
+			}
+		}
+		if ( count( $j ) < 100 ) {
+			break;
+		}
+	}
+	update_option( 'prezium_sergo_all', $list, false );
+	return $list;
+}
+
 function prezium_render_sergo_page() {
 	if ( ! current_user_can( 'manage_options' ) ) {
 		return;
 	}
-	require_once get_template_directory() . '/inc/sergo-data.php';
-	$total  = count( prezium_sergo_list() );
-	$offset = isset( $_GET['offset'] ) ? absint( $_GET['offset'] ) : 0; // phpcs:ignore WordPress.Security.NonceVerification
+	$mode    = ( isset( $_GET['mode'] ) && 'all' === $_GET['mode'] ) ? 'all' : 'sel'; // phpcs:ignore WordPress.Security.NonceVerification
+	$list    = prezium_sergo_run_list( $mode );
+	$total   = count( $list );
+	$offset  = isset( $_GET['offset'] ) ? absint( $_GET['offset'] ) : 0; // phpcs:ignore WordPress.Security.NonceVerification
 	$running = isset( $_GET['run'] ); // phpcs:ignore WordPress.Security.NonceVerification
 	echo '<div class="wrap"><h1>' . esc_html__( 'Sergo-Import', 'prezium' ) . '</h1>';
-	echo '<p>' . esc_html( sprintf( __( 'Importiert %d Produkte (Türen, Parkett, Terrassendielen, Möbel, Licht) mit Bildern. Mehrfaches Ausführen erzeugt keine Dubletten.', 'prezium' ), $total ) ) . '</p>';
-	if ( $running && $offset < $total ) {
-		echo '<p><strong>' . esc_html( sprintf( __( 'Fortschritt: %1$d von %2$d …', 'prezium' ), $offset, $total ) ) . '</strong></p>';
-	} elseif ( $running ) {
-		echo '<div class="notice notice-success"><p>' . esc_html__( 'Import abgeschlossen.', 'prezium' ) . '</p></div>';
-	}
-	if ( ! $running || $offset < $total ) {
-		echo '<form id="prez-sergo" method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '">';
-		echo '<input type="hidden" name="action" value="prezium_sergo_import"><input type="hidden" name="offset" value="' . esc_attr( $running ? $offset : 0 ) . '">';
+	if ( ! $running ) {
+		echo '<p>' . esc_html( sprintf( __( 'Feste Auswahl: %d Produkte (Türen, Parkett, Terrassendielen, Möbel, Licht).', 'prezium' ), count( prezium_sergo_run_list( 'sel' ) ) ) ) . '</p>';
+		echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" style="display:inline-block;margin-right:12px">';
+		echo '<input type="hidden" name="action" value="prezium_sergo_import"><input type="hidden" name="offset" value="0"><input type="hidden" name="mode" value="sel">';
 		wp_nonce_field( 'prezium_sergo_import' );
-		submit_button( $running ? __( 'Weiter', 'prezium' ) : __( 'Import starten', 'prezium' ) );
+		submit_button( __( 'Auswahl importieren', 'prezium' ), 'secondary', 'submit', false );
 		echo '</form>';
-		if ( $running ) {
-			echo '<script>document.getElementById("prez-sergo").submit();</script>';
+		echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '" style="display:inline-block">';
+		echo '<input type="hidden" name="action" value="prezium_sergo_scan">';
+		wp_nonce_field( 'prezium_sergo_scan' );
+		submit_button( __( 'Gesamten Katalog scannen', 'prezium' ), 'primary', 'submit', false );
+		echo '</form>';
+		$known = get_option( 'prezium_sergo_all', array() );
+		if ( $known ) {
+			$by = array_count_values( $known );
+			arsort( $by );
+			echo '<h2>' . esc_html( sprintf( __( 'Gescannt: %d Produkte', 'prezium' ), count( $known ) ) ) . '</h2><ul>';
+			foreach ( $by as $b => $n ) {
+				echo '<li>' . esc_html( $b . ': ' . $n ) . '</li>';
+			}
+			echo '</ul>';
+			echo '<form method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '">';
+			echo '<input type="hidden" name="action" value="prezium_sergo_import"><input type="hidden" name="offset" value="0"><input type="hidden" name="mode" value="all">';
+			wp_nonce_field( 'prezium_sergo_import' );
+			submit_button( __( 'Alle importieren', 'prezium' ) );
+			echo '</form>';
+			echo '<p>' . esc_html__( 'Mehrfaches Ausführen erzeugt keine Dubletten (Abgleich nach Artikelnummer). Seite während des Imports geöffnet lassen.', 'prezium' ) . '</p>';
 		}
+	} elseif ( $offset < $total ) {
+		echo '<p><strong>' . esc_html( sprintf( __( 'Fortschritt: %1$d von %2$d …', 'prezium' ), min( $offset, $total ), $total ) ) . '</strong></p>';
+		echo '<form id="prez-sergo" method="post" action="' . esc_url( admin_url( 'admin-post.php' ) ) . '">';
+		echo '<input type="hidden" name="action" value="prezium_sergo_import"><input type="hidden" name="offset" value="' . esc_attr( $offset ) . '"><input type="hidden" name="mode" value="' . esc_attr( $mode ) . '">';
+		wp_nonce_field( 'prezium_sergo_import' );
+		submit_button( __( 'Weiter', 'prezium' ) );
+		echo '</form><script>document.getElementById("prez-sergo").submit();</script>';
+	} else {
+		echo '<div class="notice notice-success"><p>' . esc_html__( 'Import abgeschlossen.', 'prezium' ) . '</p></div>';
 	}
 	echo '</div>';
 }
+
+add_action( 'admin_post_prezium_sergo_scan', function () {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		wp_die( esc_html__( 'Keine Berechtigung.', 'prezium' ), '', array( 'response' => 403 ) );
+	}
+	check_admin_referer( 'prezium_sergo_scan' );
+	@set_time_limit( 280 ); // phpcs:ignore
+	prezium_sergo_scan();
+	wp_safe_redirect( admin_url( 'edit.php?post_type=prezium_product&page=prezium-sergo' ) );
+	exit;
+} );
 
 add_action( 'admin_post_prezium_sergo_import', function () {
 	if ( ! current_user_can( 'manage_options' ) ) {
 		wp_die( esc_html__( 'Keine Berechtigung.', 'prezium' ), '', array( 'response' => 403 ) );
 	}
 	check_admin_referer( 'prezium_sergo_import' );
-	require_once get_template_directory() . '/inc/sergo-data.php';
 	@set_time_limit( 280 ); // phpcs:ignore
+	$mode   = ( isset( $_POST['mode'] ) && 'all' === $_POST['mode'] ) ? 'all' : 'sel';
 	$offset = isset( $_POST['offset'] ) ? absint( $_POST['offset'] ) : 0;
-	$slice  = array_slice( prezium_sergo_list(), $offset, PREZIUM_SERGO_BATCH, true );
+	$slice  = array_slice( prezium_sergo_run_list( $mode ), $offset, PREZIUM_SERGO_BATCH, true );
 	foreach ( $slice as $slug => $bereich ) {
 		prezium_sergo_import_one( $slug, $bereich );
 	}
-	wp_safe_redirect( admin_url( 'edit.php?post_type=prezium_product&page=prezium-sergo&run=1&offset=' . ( $offset + PREZIUM_SERGO_BATCH ) ) );
+	wp_safe_redirect( admin_url( 'edit.php?post_type=prezium_product&page=prezium-sergo&run=1&mode=' . $mode . '&offset=' . ( $offset + PREZIUM_SERGO_BATCH ) ) );
 	exit;
 } );
 
