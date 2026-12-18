@@ -254,3 +254,51 @@ function prezium_sergo_import_one( $slug, $bereich ) {
 	}
 	return $id;
 }
+
+/**
+ * Einmaliger Auto-Lauf nach dem Deployment: scannt den Katalog und importiert ihn
+ * in Paketen über WP-Cron (kein Admin-Login nötig). Steuerung über Option 'prezium_sergo_auto_v1'.
+ * Zurücksetzen: Option löschen. Stoppen: Option auf 'done' setzen.
+ */
+const PREZIUM_SERGO_AUTO = 'prezium_sergo_auto_v1';
+
+add_action( 'init', function () {
+	if ( get_option( PREZIUM_SERGO_AUTO ) || defined( 'PREZIUM_NO_SERGO_AUTO' ) ) {
+		return;
+	}
+	update_option( PREZIUM_SERGO_AUTO, array( 'step' => 'scan', 'offset' => 0, 'started' => time() ), false );
+	wp_schedule_single_event( time() + 5, 'prezium_sergo_auto_tick' );
+}, 20 );
+
+add_action( 'prezium_sergo_auto_tick', function () {
+	$st = get_option( PREZIUM_SERGO_AUTO );
+	if ( ! is_array( $st ) ) {
+		return;
+	}
+	if ( get_transient( 'prezium_sergo_auto_lock' ) ) {
+		wp_schedule_single_event( time() + 30, 'prezium_sergo_auto_tick' );
+		return;
+	}
+	set_transient( 'prezium_sergo_auto_lock', 1, 240 );
+	@set_time_limit( 200 ); // phpcs:ignore
+	if ( 'scan' === $st['step'] ) {
+		$list = prezium_sergo_scan();
+		$st['step']  = $list ? 'import' : 'done';
+		$st['total'] = count( $list );
+	} else {
+		$list  = prezium_sergo_run_list( 'all' );
+		$slice = array_slice( $list, (int) $st['offset'], PREZIUM_SERGO_BATCH, true );
+		foreach ( $slice as $slug => $bereich ) {
+			prezium_sergo_import_one( $slug, $bereich );
+		}
+		$st['offset'] += PREZIUM_SERGO_BATCH;
+		if ( $st['offset'] >= count( $list ) ) {
+			$st['step'] = 'done';
+		}
+	}
+	update_option( PREZIUM_SERGO_AUTO, 'done' === $st['step'] ? array_merge( $st, array( 'finished' => time() ) ) : $st, false );
+	delete_transient( 'prezium_sergo_auto_lock' );
+	if ( 'done' !== $st['step'] ) {
+		wp_schedule_single_event( time() + 3, 'prezium_sergo_auto_tick' );
+	}
+} );
